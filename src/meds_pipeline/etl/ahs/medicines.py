@@ -43,6 +43,10 @@ class AHSMedicines(ComponentETL):
       - code: MEDICINE//ATC//{SUPP_DRUG_ATC_CODE}
       - code_system: ATC
       - Rows without valid SUPP_DRUG_ATC_CODE are dropped
+
+    KNOWN ISSUE (open): 5.8M dispenses (4.4%) have no ATC and are dropped;
+    4.9M of them have a DRUG_DIN, which is never used. 363 level-5 ATC codes
+    (7.8% of events) have no RxNorm ingredient and get only a class name.
     """
 
     CHUNK_SIZE = 1_000_000

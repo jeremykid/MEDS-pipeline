@@ -88,6 +88,10 @@ class MIMICMedicines(ComponentETL):
         """
         Only use NDC. Return code formatted as MEDICINE//NDC//{ndc} and code_system='NDC'.
         Missing/empty NDC -> empty string (will be dropped later).
+
+        KNOWN ISSUE (open): ndc == 0 is NOT a drug. 2.52M prescriptions (12.4%)
+        with ndc = 0 (saline flush, bags, dextrose, insulin, ...) all collapse
+        into one code, MEDICINE//NDC//0. Missing-NDC rows (33k) are dropped.
         """
         if "ndc" not in df.columns:
             ndc_series = pd.Series([""] * len(df), index=df.index)
