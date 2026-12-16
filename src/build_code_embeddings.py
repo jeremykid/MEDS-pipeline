@@ -35,6 +35,10 @@ from meds_pipeline.text_embeddings.code_vocab_extractor import (  # noqa: E402
     TARGET_EVENT_TYPES,
     extract_code_vocab,
 )
+from meds_pipeline.text_embeddings.drug_identity import (  # noqa: E402
+    DrugIdentityMap,
+    is_medication_event_type,
+)
 from meds_pipeline.text_embeddings.embed_text import PAD_ID  # noqa: E402
 from meds_pipeline.text_embeddings.registry import (  # noqa: E402
     available_encoders,
@@ -105,6 +109,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help=(
             "Comma-separated MEDS event_type values to embed "
             f"(default: {','.join(TARGET_EVENT_TYPES)}; use lab for lab-only artifacts)"
+        ),
+    )
+    parser.add_argument(
+        "--drug-identity-map",
+        type=Path,
+        default=None,
+        help=(
+            "drug_identity.parquet (or its directory) from src/build_drug_identity_map.py. "
+            "Required when --event-types includes medication.* events."
         ),
     )
     parser.add_argument(
@@ -188,8 +201,23 @@ def main(argv: list[str] | None = None) -> int:
                 "it, or choose a different --artifact-name."
             )
 
+    drug_identity = None
+    if args.drug_identity_map is not None:
+        drug_identity = DrugIdentityMap.load(args.drug_identity_map)
+        print(
+            f"Drug identity map: {drug_identity.provenance['path']} "
+            f"({len(drug_identity.entries):,} resolved codes)"
+        )
+    elif any(is_medication_event_type(et) for et in event_types):
+        raise SystemExit(
+            "--event-types includes medication events; pass --drug-identity-map "
+            "(medication value_text is dosage metadata, not the drug identity)."
+        )
+
     print(f"Scanning MEDS data: {meds_data}")
-    result = extract_code_vocab(meds_data, event_types=event_types)
+    result = extract_code_vocab(
+        meds_data, event_types=event_types, drug_identity=drug_identity
+    )
     print(
         f"Extracted n_codes={result.n_codes:,} vocab_size={result.vocab_size:,} "
         f"vocab_hash={result.vocab_hash[:12]}..."
@@ -202,6 +230,8 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"Dry run complete. Real codes missing description: " f"{max(missing, 0):,}"
         )
+        sources = result.vocab["description_source"].iloc[2:].value_counts().to_dict()
+        print(f"description_source counts: {sources}")
         return 0
 
     model = args.model or default_model_for(encoder_kind)
@@ -259,6 +289,7 @@ def main(argv: list[str] | None = None) -> int:
         sentence_transformers_version=st_version,
         torch_version=torch_version,
         device=args.device,
+        drug_identity=None if drug_identity is None else drug_identity.provenance,
     )
     validate_artifact(result.vocab, embeddings, manifest)
     artifact_dir = publish_artifact(

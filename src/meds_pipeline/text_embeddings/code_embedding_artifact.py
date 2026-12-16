@@ -17,6 +17,7 @@ import pandas as pd
 
 from .base import TextEncoder
 
+from meds_pipeline.text_embeddings.drug_identity import is_medication_event_type
 from meds_pipeline.text_embeddings.embed_text import (
     MISSING_DESCRIPTION_SENTINEL,
     PAD_CODE,
@@ -140,8 +141,9 @@ def build_manifest(
     sentence_transformers_version: str | None = None,
     torch_version: str | None = None,
     device: str | None = None,
+    drug_identity: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    return {
+    manifest = {
         "artifact_schema_version": ARTIFACT_SCHEMA_VERSION,
         "artifact_version": ARTIFACT_VERSION,
         "artifact_kind": ARTIFACT_KIND,
@@ -174,6 +176,14 @@ def build_manifest(
         or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "creation_commit": str(creation_commit),
     }
+    if drug_identity is not None:
+        # Medication codes use a site-invariant template instead of text_template.
+        manifest["drug_identity"] = dict(drug_identity)
+        manifest["medication_text_template"] = drug_identity.get("text_template")
+        manifest["medication_text_template_version"] = drug_identity.get(
+            "text_template_version"
+        )
+    return manifest
 
 
 def normalize_manifest(manifest: Mapping[str, Any]) -> dict[str, Any]:
@@ -287,15 +297,24 @@ def validate_artifact(
     if not np.isfinite(embeddings).all():
         raise ValueError("embeddings contain NaN or Inf")
 
-    # Spot-check embed_text reconstruction for real rows.
+    # Spot-check embed_text reconstruction for real rows. Medication codes with a
+    # drug identity use the site-invariant medication template instead.
+    medication_template = manifest.get("medication_text_template")
     for row in vocab.loc[vocab["code_id"] >= UNK_ID + 1].itertuples(index=False):
         description = None if pd.isna(row.description) else str(row.description)
-        expected = build_embed_text(
-            event_type=str(row.event_type),
-            code_system=str(row.code_system),
-            code=str(row.code),
-            description=description,
-        )
+        if (
+            medication_template
+            and description is not None
+            and is_medication_event_type(row.event_type)
+        ):
+            expected = str(medication_template).format(ingredients=description)
+        else:
+            expected = build_embed_text(
+                event_type=str(row.event_type),
+                code_system=str(row.code_system),
+                code=str(row.code),
+                description=description,
+            )
         if str(row.embed_text) != expected:
             raise ValueError(
                 f"embed_text mismatch for code={row.code!r}: "

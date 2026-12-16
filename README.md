@@ -287,6 +287,48 @@ Outputs: `code_vocab.parquet`, `embeddings.npy`, and `manifest.json` under
 PAD is row 0, UNK is row 1. Use distinct artifact names for different encoders;
 replacing an existing output requires `--overwrite`.
 
+### Medication embeddings (drug identity)
+
+Medication `value_text` holds dispense/order metadata (`amt=60 | unit=TAB`,
+`dose=75 mg | route=PO`), **not** the drug. Embedding it would give each drug a
+vector driven by dosage strings, or by event type + raw code only. AHS (ATC)
+and MIMIC (NDC) would also never share a vector for the same drug. So
+medication codes need a drug identity map. `build_code_embeddings.py` refuses
+`medication.*` event types without one.
+
+```bash
+# 1) Map every MEDICINE// code to RxNorm ingredient names (RxNav; public codes only)
+PYTHONPATH=src python src/build_drug_identity_map.py \
+  --source mimic \
+  --meds-data .../mimic/mimic_meds_core_by_patient \
+  --output-dir .../mimic/ehr_encoder_artifacts/drug_identity/v1 \
+  --rxnav-cache .../ehr_encoder_artifacts/drug_identity/rxnav_cache.json \
+  --mimic-prescriptions <mimiciv-3.1>/hosp/prescriptions.csv.gz
+# (AHS: --source ahs; the ATC class-name fallback is used automatically)
+
+# 2) Embed as "medication | <ingredients>" (identical text at both sites)
+PYTHONPATH=src python src/build_code_embeddings.py \
+  --source mimic --meds-data .../mimic/mimic_meds_core_by_patient \
+  --output-root .../mimic/ehr_encoder_artifacts \
+  --event-types medication.order --artifact-name med \
+  --drug-identity-map .../mimic/ehr_encoder_artifacts/drug_identity/v1 \
+  --device cuda --batch-size 128
+```
+
+Each code is resolved with the first source that works, best first:
+
+1. `rxnorm`: RxNav ATC→RxCUI or NDC→RxCUI (obsolete NDCs too), then ingredients.
+2. `atc_class`: ATC class name.
+3. `ndc_name`: FDA generic name.
+4. `prescription_drug_name`: the most frequent MIMIC `drug`.
+
+`MEDICINE//NDC//0` (a MIMIC placeholder mixing saline, bags, dextrose, insulin, …)
+is never given a name. **Known issue:** see
+[doc/KNOWN_ISSUE_MIMIC_NDC0.md](doc/KNOWN_ISSUE_MIMIC_NDC0.md).
+AHS has missing / class-only drug identity for ~13% of dispenses: see
+[doc/KNOWN_ISSUE_AHS_DRUG_IDENTITY.md](doc/KNOWN_ISSUE_AHS_DRUG_IDENTITY.md). The map's sha256 and the medication template are recorded
+in the embedding manifest (`drug_identity`, `medication_text_template`).
+
 ### Replacing the text encoder
 
 For SentenceTransformer models, change `--model` and `--revision`. For other

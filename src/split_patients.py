@@ -17,7 +17,6 @@ import pandas as pd
 import random
 random.seed(42)
 temp = pd.read_csv('/data/padmalab_external/special_project/physionet.org/files/mimic-iv-ecg-ext-icd-labels/1.0.1/records_w_diag_icd10.csv')
-temp = temp[~temp['age'].isna()]
 
 ecg_record_df = pd.read_csv('/data/padmalab_external/special_project/physionet.org/files/mimic-iv-ecg/1.0/record_list.csv')
 
