@@ -1,4 +1,10 @@
-"""Extract a deterministic clinical code vocabulary from MEDS parquet."""
+"""Extract a deterministic clinical code vocabulary from MEDS parquet.
+
+Medication rows are special: their ``value_text`` holds dispense/order metadata
+(amount, dose, route), not drug identity, so it is never used as a description.
+Medication descriptions come only from a ``DrugIdentityMap`` (RxNorm ingredient
+names) and render as the site-invariant text ``"medication | <ingredients>"``.
+"""
 
 from __future__ import annotations
 
@@ -19,6 +25,11 @@ from meds_pipeline.text_embeddings.embed_text import (
     UNK_ID,
     build_embed_text,
     resolve_code_system,
+)
+from meds_pipeline.text_embeddings.drug_identity import (
+    DrugIdentityMap,
+    is_medication_event_type,
+    medication_embed_text,
 )
 from meds_pipeline.etl.code_descriptions import clean_description
 
@@ -147,11 +158,22 @@ def extract_code_vocab(
     meds_data: str | Path,
     *,
     event_types: Sequence[str] = TARGET_EVENT_TYPES,
+    drug_identity: DrugIdentityMap | None = None,
 ) -> CodeVocabResult:
-    """Scan MEDS parquet and return a PAD/UNK-prefixed code vocabulary table."""
+    """Scan MEDS parquet and return a PAD/UNK-prefixed code vocabulary table.
+
+    Requesting a medication event type requires ``drug_identity``: without it the
+    medication vectors would encode only event type / raw code (or dosage text).
+    """
+    allowed = {str(et) for et in event_types}
+    if drug_identity is None and any(is_medication_event_type(et) for et in allowed):
+        raise ValueError(
+            "Medication event types need a drug identity map (drug_identity=...). "
+            "MEDS medication value_text holds dosage metadata, not the drug name; "
+            "build one with src/build_drug_identity_map.py."
+        )
     paths = list_meds_bucket_files(meds_data)
     fingerprint = meds_data_fingerprint(paths)
-    allowed = {str(et) for et in event_types}
 
     n_events: Counter[str] = Counter()
     event_type_counts: dict[str, Counter[str]] = defaultdict(Counter)
@@ -214,7 +236,11 @@ def extract_code_vocab(
                 source_tables[str(row.code)].add(text)
 
         # Unique value_text per code to avoid cleaning millions of duplicates.
+        # Medication value_text is dosage metadata, never a drug description.
         desc_pairs = sub[["code", "event_type", "value_text"]].drop_duplicates()
+        desc_pairs = desc_pairs[
+            ~desc_pairs["event_type"].map(is_medication_event_type).astype(bool)
+        ]
         for row in desc_pairs.itertuples(index=False):
             cleaned = clean_value_text_for_embedding(row.event_type, row.value_text)
             if cleaned:
@@ -232,6 +258,7 @@ def extract_code_vocab(
             "description": pd.NA,
             "embed_text": "",
             "has_description": False,
+            "description_source": "",
             "source_tables": "",
             "n_events": 0,
             "n_description_variants": 0,
@@ -244,6 +271,7 @@ def extract_code_vocab(
             "description": pd.NA,
             "embed_text": UNK_EMBED_TEXT,
             "has_description": False,
+            "description_source": "",
             "source_tables": "",
             "n_events": 0,
             "n_description_variants": 0,
@@ -260,12 +288,23 @@ def extract_code_vocab(
         code_system = systems[0] if systems else resolve_code_system(code, None)
         desc_variants = sorted(descriptions[code])
         description = desc_variants[0] if desc_variants else None
-        embed_text = build_embed_text(
-            event_type=event_type,
-            code_system=code_system,
-            code=code,
-            description=description,
+        description_source = "value_text" if description is not None else "none"
+        identity = (
+            drug_identity.get(code)
+            if drug_identity is not None and is_medication_event_type(event_type)
+            else None
         )
+        if identity is not None:
+            description, description_source = identity
+            desc_variants = [description]
+            embed_text = medication_embed_text(description)
+        else:
+            embed_text = build_embed_text(
+                event_type=event_type,
+                code_system=code_system,
+                code=code,
+                description=description,
+            )
         rows.append(
             {
                 "code_id": next_id,
@@ -275,6 +314,7 @@ def extract_code_vocab(
                 "description": description if description is not None else pd.NA,
                 "embed_text": embed_text,
                 "has_description": description is not None,
+                "description_source": description_source,
                 "source_tables": ";".join(sorted(source_tables[code])),
                 "n_events": int(n_events[code]),
                 "n_description_variants": len(desc_variants),
@@ -290,6 +330,7 @@ def extract_code_vocab(
     vocab["description"] = vocab["description"].astype("string")
     vocab["embed_text"] = vocab["embed_text"].astype("string")
     vocab["has_description"] = vocab["has_description"].astype(bool)
+    vocab["description_source"] = vocab["description_source"].astype("string")
     vocab["source_tables"] = vocab["source_tables"].astype("string")
     vocab["n_events"] = vocab["n_events"].astype("int64")
     vocab["n_description_variants"] = vocab["n_description_variants"].astype("int64")
